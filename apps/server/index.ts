@@ -9,7 +9,7 @@ import { REC_AMOUNT_BEGIN } from "@finans/engine";
 import { db, initDb, nowLocal, todayLocal, zarfGecerli, TENANT_TABLES, GLOBAL_SETTING_KEYS, type TxClient } from "./db.js";
 import { loadAllData } from "./data.js";
 import { topluIslemYaz, topluKartYaz, topluVirmanYaz, topluTradeYaz, acilisGuncelle, type TopluVirman, type TopluTrade } from "./toplu.js";
-import { refreshAll, backfillPriceHistory, refreshCorporateActions, refreshCompanyEvents } from "./prices.js";
+import { refreshAll, backfillPriceHistory, refreshCorporateActions, refreshCompanyEvents, gecerliFiyat } from "./prices.js";
 import { refreshBenchmarks, autoBackfill } from "./benchmarks.js";
 import { hashPassword, verifyPassword, createSession, getSessionUser, deleteSession, revokeUserSessions, createEmailToken, consumeEmailToken, peekEmailToken, purgeStaleEmailTokens, SESSION_COOKIE, type SessionUser , sahteSalt, e2eeMalzemeDogrula, PAKET } from "./auth.js";
 import { ZARF, ZARF_DUZ, type ZarfliTablo } from "@finans/crypto/map";
@@ -1423,6 +1423,7 @@ api.put("/prices", async (c) => {
   const uid = c.get("user").id;
   const { symbol, asset_type, price, currency } = (await c.req.json().catch(() => ({}))) as any;
   if (!symbol || !asset_type || typeof price !== "number") return c.json({ error: "eksik alan" }, 400);
+  if (!gecerliFiyat(price)) return c.json({ error: "Fiyat sıfırdan büyük olmalı" }, 400);
   const ccy = currency === "USD" ? "USD" : "TRY"; // elle girilen fiyat sembolün biriminde
   await db.run(
     `INSERT INTO user_prices (user_id, symbol, asset_type, price, updated_at, currency) VALUES (?,?,?,?,?,?)

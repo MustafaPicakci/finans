@@ -4,6 +4,11 @@ import { db, nowLocal, todayLocal } from "./db.js";
 const UPSERT_PRICE =
   `INSERT INTO prices (symbol, asset_type, price, source, updated_at, currency) VALUES (?,?,?,?,?,?)
    ON CONFLICT (symbol, asset_type) DO UPDATE SET price=excluded.price, source=excluded.source, updated_at=excluded.updated_at, currency=excluded.currency`;
+/* Piyasada sıfır/eksi fiyat yoktur — kaynaktan böyle bir değer gelirse "veri yok" demektir
+   (TEFAS aracısı NAV'ı hesaplanmamış fonu price=0 ile döndürüyor). Kaydedilirse eski doğru
+   fiyatın üstüne yazılır ve pozisyon −%100 görünür; reddedilince eski fiyat yerinde kalır. */
+export const gecerliFiyat = (p: unknown): p is number => typeof p === "number" && Number.isFinite(p) && p > 0;
+
 const UPSERT_HISTORY =
   `INSERT INTO price_history (symbol, asset_type, date, price, currency) VALUES (?,?,?,?,?)
    ON CONFLICT (symbol, asset_type, date) DO UPDATE SET price=excluded.price, currency=excluded.currency`;
@@ -27,7 +32,7 @@ async function yahoo(sym: string): Promise<number | null> {
     if (!r.ok) return null;
     const j: any = await r.json();
     const p = j?.chart?.result?.[0]?.meta?.regularMarketPrice;
-    return typeof p === "number" ? p : null;
+    return gecerliFiyat(p) ? p : null;
   } catch {
     return null;
   }
@@ -54,7 +59,7 @@ export async function yahooHistory(sym: string, range = "1y"): Promise<{ date: s
     const out: { date: string; price: number }[] = [];
     for (let i = 0; i < ts.length; i++) {
       const c = close[i];
-      if (typeof c !== "number" || !isFinite(c)) continue; // tatil / eksik bar
+      if (!gecerliFiyat(c)) continue; // tatil / eksik bar / sıfır
       const d = new Date(ts[i] * 1000);
       const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
       out.push({ date, price: c });
@@ -219,8 +224,14 @@ async function fetchTefasSnapshot(neededCodes: Set<string>): Promise<Map<string,
       if (!r.ok) { console.error(`[prices] TEFAS returns-by-date HTTP=${r.status}`); break; }
       const j: any = await r.json();
       const groups: { fund_type?: string; funds?: { fund_code?: string; price?: number }[] }[] = j?.data ?? [];
-      groups.forEach((g) => (g.funds ?? []).forEach((f) => { if (f.fund_code && typeof f.price === "number") map.set(f.fund_code, f.price); }));
+      const sifir: string[] = [];
+      groups.forEach((g) => (g.funds ?? []).forEach((f) => {
+        if (!f.fund_code) return;
+        if (gecerliFiyat(f.price)) map.set(f.fund_code, f.price);
+        else if (neededCodes.has(f.fund_code)) sifir.push(f.fund_code);
+      }));
       console.error(`[prices] TEFAS returns-by-date: ${groups.length} tür, toplam ${map.size} fon fiyatı; aranan ${[...neededCodes].filter((c) => map.has(c)).length}/${neededCodes.size} bulundu.`);
+      if (sifir.length) console.error(`[prices] TEFAS geçersiz (0/boş) fiyat döndü, eski fiyat korunuyor: ${sifir.join(", ")}`);
       break;
     } catch (e) {
       console.error("[prices] TEFAS returns-by-date hata:", e);
@@ -301,52 +312,74 @@ export async function refreshAll(): Promise<RefreshResult[]> {
   if (!held.length) return [];
 
   /* TEFAS NAV'ı günde bir hesaplandığından fetchTefasSnapshot() da günde bir kez ÇEKİLİR
-     (RapidAPI ücretsiz kotasını korumak için) — tefas_last_fetch bugüne eşitse atlanır. */
-  const lastFetch = (await db.get<{ value: string }>("SELECT value FROM settings WHERE key='tefas_last_fetch'"))?.value;
-  const lastAttempt = Number((await db.get<{ value: string }>("SELECT value FROM settings WHERE key='tefas_last_attempt'"))?.value ?? 0);
+     (RapidAPI ücretsiz kotasını korumak için) — tefas_last_fetch bugüne eşitse atlanır.
+     "Bugün bitti" kararı TUTTUĞUMUZ her fonun geçerli fiyatı geldiğinde verilir: aracı NAV'ı
+     henüz hesaplanmamış fonu yanıtta price=0 ile döndürüyor (KLU/TP2/TLY, 2026-12), yanıtın
+     geri kalanı dolu olduğu için eskiden gün "başarılı" işaretleniyor ve o fonlar bir gün
+     geride kalıyordu. Eksik varsa gelenler yazılır, gün açık kalır ve aşağıdaki geri-çekilmeyle
+     SAATTE BİR yeniden denenir — ama günde en çok TEFAS_MAX_DENEME tur: hiç gelmeyecek bir
+     fon (kapanmış, yanlış kod) her gün 24 isteği boşa yakmasın. */
+  const ayar = async (key: string) => (await db.get<{ value: string }>("SELECT value FROM settings WHERE key=?", key))?.value;
+  const ayarYaz = (key: string, value: string) =>
+    db.run("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", key, value);
+  const lastFetch = await ayar("tefas_last_fetch");
+  const lastAttempt = Number((await ayar("tefas_last_attempt")) ?? 0);
   const heldFon = held.filter((h) => h.asset_type === "FON");
   const neededCodes = new Set(heldFon.map((h) => h.symbol));
   const alreadySucceededToday = lastFetch === today;
-  /* Boş/başarısız deneme tefas_last_fetch'i işaretlemez → aksi halde cron her 30 dk yeniden
-     dener (log spam + boşa kota; ör. resmi tatilde NAV yayınlanmaz). Geri-çekilme: başarısız
-     denemeden sonra 1 saat bekle. Böylece geç yayınlanan NAV / geçici hata için gün içinde
-     saatte bir tekrar denenir, ama her cron turunda hammering yapılmaz. */
+  /* Başarısız ya da eksik deneme tefas_last_fetch'i işaretlemez; geri-çekilme: son denemeden
+     sonra 1 saat bekle. Böylece geç yayınlanan NAV / geçici hata için gün içinde saatte bir
+     tekrar denenir, ama her cron turunda (30 dk) hammering yapılmaz. */
   const TEFAS_RETRY_BACKOFF_MS = 60 * 60_000;
+  const TEFAS_MAX_DENEME = 12;
   const recentlyAttempted = Date.now() - lastAttempt < TEFAS_RETRY_BACKOFF_MS;
   const shouldTryTefas = heldFon.length > 0 && !alreadySucceededToday && !recentlyAttempted;
   const tefasMap = shouldTryTefas ? await fetchTefasSnapshot(neededCodes) : null;
   if (shouldTryTefas) {
-    /* denemeyi (başarı/başarısızlık fark etmez) işaretle — başarısızsa geri-çekilme bundan sayılır */
-    await db.run("INSERT INTO settings (key,value) VALUES ('tefas_last_attempt',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", String(Date.now()));
-  }
-  /* bugün taze FON fiyatı gelmedi (kota/hız/ağ/boş yanıt) VEYA geri-çekilmede atlandı —
-     prices tablosundaki bayat (önceki günden kalma) fiyatı "başarılı" gibi göstermek
-     yanıltıcı olur; diğer varlık türleriyle tutarlı şekilde ok:false dönülür */
-  const tefasAttemptFailed = heldFon.length > 0 && !alreadySucceededToday && (!tefasMap || tefasMap.size === 0);
-  if (tefasMap && tefasMap.size > 0) {
-    /* aranan fonları bulana kadar taranan sayfalarda görülen TÜM fonlar (bedavaya gelen
-       yan veri) saklanır, sadece tuttuklarımız değil — aynı gün yeni bir fon eklenirse
-       fiyatı zaten hazır olabilir. tefas_last_fetch de aynı işlemde atomik yazılır. */
-    await db.tx(async (t) => {
-      await t.run("INSERT INTO settings (key,value) VALUES ('tefas_last_fetch',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", today);
-      for (const [code, price] of tefasMap) {
-        await t.run(UPSERT_PRICE, code, "FON", price, "auto", now, "TRY"); // TEFAS NAV her zaman TRY
-        await t.run(UPSERT_HISTORY, code, "FON", today, price, "TRY");
-      }
-    });
+    /* denemeyi (başarı/başarısızlık fark etmez) işaretle — geri-çekilme bundan sayılır */
+    await ayarYaz("tefas_last_attempt", String(Date.now()));
+    /* "<gün>:<tur>" — gün değişince sayaç kendiliğinden sıfırlanır */
+    const [denemeGunu, denemeSayisi] = ((await ayar("tefas_deneme")) ?? "").split(":");
+    const deneme = (denemeGunu === today ? Number(denemeSayisi) || 0 : 0) + 1;
+    await ayarYaz("tefas_deneme", `${today}:${deneme}`);
+    const eksik = [...neededCodes].filter((c) => !tefasMap?.has(c));
+    const gunBitti = eksik.length === 0 || deneme >= TEFAS_MAX_DENEME;
+    if (eksik.length) {
+      console.error(
+        `[prices] TEFAS: ${eksik.length} fonun bugünkü fiyatı yok (${eksik.join(", ")}) — ` +
+          (gunBitti ? `günlük ${TEFAS_MAX_DENEME} deneme doldu, yarın yeniden.` : `deneme ${deneme}/${TEFAS_MAX_DENEME}, 1 saat sonra yeniden.`),
+      );
+    }
+    if (tefasMap && tefasMap.size > 0) {
+      /* yanıtta görülen TÜM fonlar (bedavaya gelen yan veri) saklanır, sadece tuttuklarımız
+         değil — aynı gün yeni bir fon eklenirse fiyatı zaten hazır olabilir. */
+      await db.tx(async (t) => {
+        if (gunBitti) {
+          await t.run("INSERT INTO settings (key,value) VALUES ('tefas_last_fetch',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", today);
+        }
+        for (const [code, price] of tefasMap) {
+          await t.run(UPSERT_PRICE, code, "FON", price, "auto", now, "TRY"); // TEFAS NAV her zaman TRY
+          await t.run(UPSERT_HISTORY, code, "FON", today, price, "TRY");
+        }
+      });
+    } else if (gunBitti) {
+      /* tavan doldu ve yanıt boş: bugün için vazgeç (resmî tatil — NAV yayınlanmaz) */
+      await ayarYaz("tefas_last_fetch", today);
+    }
   }
 
   const out: RefreshResult[] = [];
   for (const h of held) {
     let p: number | null;
     if (h.asset_type === "FON") {
-      if (tefasAttemptFailed) {
-        out.push({ symbol: h.symbol, asset_type: h.asset_type, ok: false });
-        continue;
-      }
-      /* bugün başarıyla çekildi (bu çağrıda ya da daha önce) — prices tablosundan oku */
-      const existing = await db.get<{ price: number }>("SELECT price FROM prices WHERE symbol=? AND asset_type='FON'", h.symbol);
-      out.push({ symbol: h.symbol, asset_type: h.asset_type, ok: existing != null, price: existing?.price });
+      /* başarı FON BAŞINA: bugün (bu çağrıda ya da önceki bir turda) fiyatı gelmiş mi? Önceki
+         günden kalan bayat fiyatı "başarılı" gibi göstermek yanıltıcı olur — diğer türlerle
+         tutarlı şekilde ok:false. Kısmi turda gelen fonlar ok, gelmeyenler değil. */
+      const existing = await db.get<{ price: number; updated_at: string }>(
+        "SELECT price, updated_at FROM prices WHERE symbol=? AND asset_type='FON'", h.symbol,
+      );
+      const bugun = existing != null && String(existing.updated_at).startsWith(today);
+      out.push({ symbol: h.symbol, asset_type: h.asset_type, ok: bugun, price: bugun ? existing.price : undefined });
       continue;
     } else {
       p = await fetchPrice(h.asset_type, h.symbol, usdTry, h.currency);

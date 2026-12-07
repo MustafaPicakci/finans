@@ -578,6 +578,15 @@ ALTER TABLE recurring DROP COLUMN amount;
     [gunOnce(45)],
   );
 
+  /* Sıfır/eksi fiyat yoktur: TEFAS aracısı bazı fonlar için (KLU/TP2/TLY, 2026-12) price=0
+     döndürdü ve bu, eski doğru fiyatın ÜSTÜNE yazıldı — pozisyon −%100 zarar, değer grafiği
+     o gün dibe. Kaynak artık reddediyor (prices.ts `gecerliFiyat`); burada önceden yazılmış
+     satırlar temizlenir. prices satırı silinince pozisyon "fiyat yok" der (0 göstermekten
+     dürüst), sonraki başarılı çekim yerine koyar. Her açılışta koşar, temizken no-op. */
+  await pool.query("DELETE FROM prices WHERE price <= 0");
+  await pool.query("DELETE FROM price_history WHERE price <= 0");
+  await pool.query("DELETE FROM user_prices WHERE price <= 0");
+
   await pool.query(`
 CREATE INDEX IF NOT EXISTS account_entries_acc_date ON account_entries (account_id, date);
 CREATE INDEX IF NOT EXISTS account_entries_source ON account_entries (source_table, source_id);
